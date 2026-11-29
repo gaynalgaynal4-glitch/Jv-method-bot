@@ -6,6 +6,8 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
+const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { Readable } = require('node:stream');
 
@@ -42,12 +44,12 @@ async function jsonRequest(url, options, label) {
   return data;
 }
 
-async function mintOtu() {
+async function mintOtu(signal) {
   if (!API_KEY) {
     throw new Error('TikQuick is not configured. Add TIKQUICK_API_KEY to the bot hosting environment.');
   }
   const url = `${PASSPORT}/passport/api/thirdparty/genotu?key=${encodeURIComponent(API_KEY)}`;
-  const data = await jsonRequest(url, {}, 'TikQuick Alfa authentication');
+  const data = await jsonRequest(url, { signal }, 'TikQuick Alfa authentication');
   if (!data.user_id || !data.token) {
     throw new Error('TikQuick authentication did not return user_id and token.');
   }
@@ -63,7 +65,7 @@ function makeUrl(base, endpoint, params = {}) {
   return url;
 }
 
-async function writeResponse(response, outputPath, label, onProgress) {
+async function writeResponse(response, outputPath, label, onProgress, signal) {
   if (!response.ok || !response.body) return errorResponse(response, label);
   const type = response.headers.get('content-type') || '';
 
@@ -73,8 +75,8 @@ async function writeResponse(response, outputPath, label, onProgress) {
     if (!downloadUrl) {
       throw new Error(`${label} returned JSON without a download URL: ${JSON.stringify(data).slice(0, 900)}`);
     }
-    const download = await request(downloadUrl);
-    return writeResponse(download, outputPath, 'TikQuick Alfa result download', onProgress);
+    const download = await request(downloadUrl, { signal });
+    return writeResponse(download, outputPath, 'TikQuick Alfa result download', onProgress, signal);
   }
 
   const declared = Number(response.headers.get('content-length') || 0);
@@ -99,7 +101,7 @@ async function writeResponse(response, outputPath, label, onProgress) {
   if (!received) throw new Error('TikQuick Alfa returned an empty video.');
 }
 
-async function processSmall(inputPath, outputPath, base, auth, onProgress) {
+async function processSmall(inputPath, outputPath, base, auth, onProgress, signal) {
   const buffer = await fs.promises.readFile(inputPath);
   const form = new FormData();
   form.append('video', new Blob([buffer], { type: 'video/mp4' }), path.basename(inputPath));
@@ -109,11 +111,11 @@ async function processSmall(inputPath, outputPath, base, auth, onProgress) {
     auth_token: auth.token
   });
   onProgress?.('Sending video to TikQuick Alfa', 0);
-  const response = await request(url, { method: 'POST', body: form });
-  await writeResponse(response, outputPath, 'TikQuick Alfa processing', onProgress);
+  const response = await request(url, { method: 'POST', body: form, signal });
+  await writeResponse(response, outputPath, 'TikQuick Alfa processing', onProgress, signal);
 }
 
-async function processChunked(inputPath, outputPath, base, auth, onProgress) {
+async function processChunked(inputPath, outputPath, base, auth, onProgress, signal) {
   const size = fs.statSync(inputPath).size;
   const total = Math.ceil(size / CHUNK_SIZE);
   const initUrl = makeUrl(base, '/api/upload/init', {
@@ -123,6 +125,7 @@ async function processChunked(inputPath, outputPath, base, auth, onProgress) {
 
   const init = await jsonRequest(initUrl, {
     method: 'POST',
+    signal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       filename: path.basename(inputPath),
@@ -150,6 +153,7 @@ async function processChunked(inputPath, outputPath, base, auth, onProgress) {
 
       const response = await request(chunkUrl, {
         method: 'POST',
+        signal,
         headers: { 'content-type': 'application/octet-stream' },
         body: chunk
       });
@@ -167,35 +171,56 @@ async function processChunked(inputPath, outputPath, base, auth, onProgress) {
   completeUrl.searchParams.set('selectmethod', METHOD_ID);
 
   onProgress?.('TikQuick Alfa is processing', null);
-  const complete = await request(completeUrl, { method: 'POST' });
-  await writeResponse(complete, outputPath, 'TikQuick Alfa processing', onProgress);
+  const complete = await request(completeUrl, { method: 'POST', signal });
+  await writeResponse(complete, outputPath, 'TikQuick Alfa processing', onProgress, signal);
 }
 
-async function processAlfa(inputPath, outputPath, onProgress = () => {}) {
+async function processAlfa(inputPath, outputPath, optimizer = false, onProgress = () => {}, signal) {
   const size = fs.statSync(inputPath).size;
   if (!size) throw new Error('Input video is empty.');
   if (size > MAX_BYTES) throw new Error(`Video exceeds ${Math.round(MAX_BYTES / 1048576)} MB.`);
 
-  const auth = await mintOtu();
+  let sourcePath = inputPath;
+  let encodedPath = '';
+  if (optimizer) {
+    const luna = require('./tikquick_luna');
+    encodedPath = path.join(os.tmpdir(), `alfa_vpi_${process.pid}_${crypto.randomBytes(5).toString('hex')}.mp4`);
+    onProgress('Selecting VPI encoder', 0);
+    try {
+      const encoded = await luna.optimize(inputPath, onProgress, signal);
+      onProgress('Downloading VPI encoded video', null);
+      await luna.downloadEncoded(encoded, encodedPath, onProgress, signal);
+      sourcePath = encodedPath;
+    } catch (error) {
+      await fs.promises.unlink(encodedPath).catch(() => {});
+      throw error;
+    }
+  }
+  let auth;
+  try { auth = await mintOtu(signal); }
+  catch (error) { if (encodedPath) await fs.promises.unlink(encodedPath).catch(() => {}); throw error; }
   const bases = [...new Set([PRIMARY_PS, FALLBACK_PS])];
   let lastError;
 
   for (const base of bases) {
     try {
-      if (size > CHUNK_THRESHOLD) {
-        await processChunked(inputPath, outputPath, base, auth, onProgress);
+      const processSize = fs.statSync(sourcePath).size;
+      if (processSize > CHUNK_THRESHOLD) {
+        await processChunked(sourcePath, outputPath, base, auth, onProgress, signal);
       } else {
-        await processSmall(inputPath, outputPath, base, auth, onProgress);
+        await processSmall(sourcePath, outputPath, base, auth, onProgress, signal);
       }
       if (!fs.existsSync(outputPath) || !fs.statSync(outputPath).size) {
         throw new Error('TikQuick Alfa did not produce a valid output file.');
       }
-      return { size: fs.statSync(outputPath).size, method: METHOD_ID };
+      if (encodedPath) await fs.promises.unlink(encodedPath).catch(() => {});
+      return { size: fs.statSync(outputPath).size, method: METHOD_ID, optimizer: Boolean(optimizer) };
     } catch (error) {
       lastError = error;
       await fs.promises.unlink(outputPath).catch(() => {});
     }
   }
+  if (encodedPath) await fs.promises.unlink(encodedPath).catch(() => {});
   throw new Error(`TikQuick Alfa failed: ${lastError?.message || 'Unknown error'}`);
 }
 

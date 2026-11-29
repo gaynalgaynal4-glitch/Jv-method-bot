@@ -80,7 +80,7 @@ async function processVideo(inputPath, outputPath, options = {}) {
     '-c', 'copy',
     '-max_interleave_delta', '0',
     outputPath,
-  ]);
+  ], { signal: options.signal });
 
   return {
     sourceFps,

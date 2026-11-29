@@ -39,14 +39,14 @@ async function jsonRequest(url, options, label) {
   return data;
 }
 
-async function retryUpload(url, bytes, label, headers = {}) {
+async function retryUpload(url, bytes, label, headers = {}, signal) {
   let last;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       const response = await request(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream', ...headers },
-        body: bytes
+        body: bytes, signal
       }, 180000);
       if (!response.ok) {
         const body = await response.text().catch(() => '');
@@ -58,6 +58,7 @@ async function retryUpload(url, bytes, label, headers = {}) {
         return;
       }
     } catch (error) {
+      if (signal?.aborted) throw error;
       last = error;
       if (error.status && error.status < 500 && error.status !== 429) throw error;
     }
@@ -66,10 +67,10 @@ async function retryUpload(url, bytes, label, headers = {}) {
   throw last || new Error(`${label} failed after retries.`);
 }
 
-async function mint(pathname) {
+async function mint(pathname, signal) {
   if (!API_KEY) throw new Error('TikQuick is not configured. Add TIKQUICK_API_KEY to your bot hosting environment.');
   const url = `${PASSPORT}/passport/api/thirdparty/${pathname}?key=${encodeURIComponent(API_KEY)}`;
-  const data = await jsonRequest(url, {}, `TikQuick ${pathname} token`);
+  const data = await jsonRequest(url, { signal }, `TikQuick ${pathname} token`);
   if (!data.token) throw new Error(`TikQuick ${pathname} endpoint did not return a token.`);
   return data;
 }
@@ -101,14 +102,14 @@ async function checkLunaFps(inputPath) {
   }
 }
 
-async function encoderLoads() {
+async function encoderLoads(signal) {
   const urls = [
     'https://vapi.tikqcapi.site',
     'https://vapi2.tikqcapi.site'
   ];
   const checks = await Promise.all(urls.map(async (base, index) => {
     try {
-      const response = await request(`${base}/loadz`, {}, 3500);
+      const response = await request(`${base}/loadz`, { signal }, 3500);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       const load = Number(data.load);
@@ -122,12 +123,13 @@ async function encoderLoads() {
   return (preferred[0] || available.sort((a,b) => a.load-b.load)[0]);
 }
 
-async function readSse(response, onProgress) {
+async function readSse(response, onProgress, signal) {
   if (!response.ok || !response.body) throw failHttp('TikQuick encoder progress', response, await response.text().catch(() => ''));
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '', outputUrl = '';
   while (true) {
+    if (signal?.aborted) { await reader.cancel().catch(() => {}); throw new Error('Job cancelled by user.'); }
     const { value, done } = await reader.read();
     buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
     const lines = buffer.split(/\r?\n/);
@@ -146,6 +148,9 @@ async function readSse(response, onProgress) {
       if (event.event === 'done') {
         if (!event.output_url_base64) throw new Error('TikQuick encoder completed without an output URL.');
         outputUrl = Buffer.from(event.output_url_base64, 'base64').toString('utf8');
+        // A completed event is terminal; do not wait for an SSE connection that stays open.
+        await reader.cancel().catch(() => {});
+        break;
       }
     }
     if (done) break;
@@ -159,17 +164,17 @@ async function readSse(response, onProgress) {
     encId = candidate.replace(/\.[a-z0-9]+$/i, '');
   } catch (_) {}
   if (!encId) throw new Error('Could not extract the encoder file ID from TikQuick output URL.');
-  return encId;
+  return { encId, outputUrl };
 }
 
-async function optimize(inputPath, onProgress) {
-  const selected = await encoderLoads();
+async function optimize(inputPath, onProgress, signal) {
+  const selected = await encoderLoads(signal);
   onProgress?.(`Selected ${selected.name.toUpperCase()} (${selected.load}% load)`, 0);
   const tokenUrl = `${PASSPORT}/passport/api/thirdparty/genenc?key=${encodeURIComponent(API_KEY)}${selected.name === 'vapi2' ? '&encoderserver=vapi2' : ''}`;
-  const tokenData = await jsonRequest(tokenUrl, {}, 'TikQuick encoder token');
+  const tokenData = await jsonRequest(tokenUrl, { signal }, 'TikQuick encoder token');
   const encoder = String(tokenData.encoder_server || selected.base).replace(/\/$/, '');
   const encToken = tokenData.token;
-  const created = await jsonRequest(`${encoder}/api/make?token=${encodeURIComponent(encToken)}`, { method: 'POST' }, 'TikQuick encoder job creation');
+  const created = await jsonRequest(`${encoder}/api/make?token=${encodeURIComponent(encToken)}`, { method: 'POST', signal }, 'TikQuick encoder job creation');
   if (!created.jobid || !created.jobtoken) throw new Error('TikQuick encoder did not return job credentials.');
 
   const size = fs.statSync(inputPath).size;
@@ -184,26 +189,28 @@ async function optimize(inputPath, onProgress) {
       await retryUpload(
         `${encoder}/api/upload/${index}?jobid=${encodeURIComponent(created.jobid)}&jobtoken=${encodeURIComponent(created.jobtoken)}`,
         buffer,
-        `TikQuick encoder chunk ${index}`
+        `TikQuick encoder chunk ${index}`,
+        {}, signal
       );
       onProgress?.(`Uploading to ${selected.name.toUpperCase()}`, Math.round(index / total * 100));
     }
   } finally { await fd.close(); }
 
-  const finished = await jsonRequest(`${encoder}/api/upload/finish?jobid=${encodeURIComponent(created.jobid)}&jobtoken=${encodeURIComponent(created.jobtoken)}`, { method: 'POST' }, 'TikQuick encoder finish');
+  const finished = await jsonRequest(`${encoder}/api/upload/finish?jobid=${encodeURIComponent(created.jobid)}&jobtoken=${encodeURIComponent(created.jobtoken)}`, { method: 'POST', signal }, 'TikQuick encoder finish');
   if (!finished.sse) throw new Error('TikQuick encoder did not return a progress stream.');
   const progressUrl = new URL(finished.sse, encoder).toString();
-  const encId = await readSse(await request(progressUrl, {}, 30 * 60 * 1000), onProgress);
-  return { encId, encoderName: selected.name };
+  const completed = await readSse(await request(progressUrl, { signal }, 30 * 60 * 1000), onProgress, signal);
+  return { ...completed, encoderName: selected.name };
 }
 
-async function downloadResponse(response, outputPath, onProgress) {
+async function downloadResponse(response, outputPath, onProgress, signal) {
   if (!response.ok || !response.body) throw failHttp('TikQuick patched video download', response, await response.text().catch(() => ''));
   const declared = Number(response.headers.get('content-length') || 0);
   if (declared && declared > MAX_BYTES) throw new Error(`TikQuick output exceeds ${Math.round(MAX_BYTES/1048576)} MB.`);
   let received = 0;
   const out = fs.createWriteStream(outputPath);
   for await (const chunk of Readable.fromWeb(response.body)) {
+    if (signal?.aborted) throw new Error('Job cancelled by user.');
     received += chunk.length;
     if (received > MAX_BYTES) {
       out.destroy();
@@ -216,13 +223,13 @@ async function downloadResponse(response, outputPath, onProgress) {
   if (!received) throw new Error('TikQuick returned an empty patched video.');
 }
 
-async function patchDirect(inputPath, outputPath, onProgress) {
+async function patchDirect(inputPath, outputPath, onProgress, signal) {
   const size = fs.statSync(inputPath).size;
-  const auth = await mint('genotu');
+  const auth = await mint('genotu', signal);
   const total = Math.ceil(size / PS_CHUNK);
   const initUrl = `${PS}/api/upload/init?auth_userid=${encodeURIComponent(auth.user_id)}&auth_token=${encodeURIComponent(auth.token)}&selectmethod=luna`;
   const init = await jsonRequest(initUrl, {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ filename: path.basename(inputPath), total_size: size, total_chunks: total })
   }, 'TikQuick Luna upload initialization');
@@ -238,41 +245,47 @@ async function patchDirect(inputPath, outputPath, onProgress) {
       await retryUpload(
         `${PS}/api/upload/chunk?job_id=${encodeURIComponent(init.job_id)}&job_otu=${encodeURIComponent(init.job_otu)}&chunk_index=${index}`,
         buffer,
-        `TikQuick Luna chunk ${index + 1}`
+        `TikQuick Luna chunk ${index + 1}`,
+        {}, signal
       );
       onProgress?.('Uploading original video to patch server', Math.round((index + 1) / total * 100));
     }
   } finally { await fd.close(); }
 
-  const complete = await request(`${PS}/api/upload/complete?job_id=${encodeURIComponent(init.job_id)}&job_otu=${encodeURIComponent(init.job_otu)}`, { method: 'POST' }, 15 * 60 * 1000);
-  await downloadResponse(complete, outputPath, onProgress);
+  const complete = await request(`${PS}/api/upload/complete?job_id=${encodeURIComponent(init.job_id)}&job_otu=${encodeURIComponent(init.job_otu)}`, { method: 'POST', signal }, 15 * 60 * 1000);
+  await downloadResponse(complete, outputPath, onProgress, signal);
 }
 
-async function patchEncoded(inputPath, outputPath, onProgress) {
-  const encoded = await optimize(inputPath, onProgress);
-  const auth = await mint('genotu');
+async function patchEncoded(inputPath, outputPath, onProgress, signal) {
+  const encoded = await optimize(inputPath, onProgress, signal);
+  const auth = await mint('genotu', signal);
   const initUrl = `${PS}/api/upload/init?auth_userid=${encodeURIComponent(auth.user_id)}&auth_token=${encodeURIComponent(auth.token)}&selectmethod=luna`;
   const init = await jsonRequest(initUrl, {
-    method: 'POST',
+    method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ filename: `${encoded.encId}.mp4`, total_size: 1, total_chunks: 1 })
   }, 'TikQuick Luna encoded-patch initialization');
   if (!init.job_id || !init.job_otu) throw new Error('TikQuick patch server did not return encoded-job credentials.');
 
   const query = `job_id=${encodeURIComponent(init.job_id)}&job_otu=${encodeURIComponent(init.job_otu)}&enc_id=${encodeURIComponent(encoded.encId)}${encoded.encoderName === 'vapi2' ? '&enc_serve=vapi2' : ''}`;
-  const response = await request(`${PS}/api/upload/complete?${query}`, { method: 'GET' }, 15 * 60 * 1000);
-  await downloadResponse(response, outputPath, onProgress);
+  const response = await request(`${PS}/api/upload/complete?${query}`, { method: 'GET', signal }, 15 * 60 * 1000);
+  await downloadResponse(response, outputPath, onProgress, signal);
 }
 
-async function processVideo(inputPath, outputPath, optimizer = false, onProgress) {
+async function processVideo(inputPath, outputPath, optimizer = false, onProgress, signal) {
   if (!API_KEY) throw new Error('TikQuick API key is missing. Add TIKQUICK_API_KEY to your hosting environment.');
   await checkLunaFps(inputPath);
   const size = fs.statSync(inputPath).size;
   if (!size || size > MAX_BYTES) throw new Error(`Video must be between 1 byte and ${Math.round(MAX_BYTES/1048576)} MB.`);
-  if (optimizer) await patchEncoded(inputPath, outputPath, onProgress);
-  else await patchDirect(inputPath, outputPath, onProgress);
+  if (optimizer) await patchEncoded(inputPath, outputPath, onProgress, signal);
+  else await patchDirect(inputPath, outputPath, onProgress, signal);
   if (!fs.existsSync(outputPath) || !fs.statSync(outputPath).size) throw new Error('TikQuick did not produce a valid patched video.');
   return { optimizer: Boolean(optimizer), size: fs.statSync(outputPath).size };
 }
 
-module.exports = { process: processVideo };
+async function downloadEncoded(encoded, outputPath, onProgress, signal) {
+  const response = await request(encoded.outputUrl, { signal }, 15 * 60 * 1000);
+  await downloadResponse(response, outputPath, onProgress, signal);
+}
+
+module.exports = { process: processVideo, optimize, downloadEncoded };
