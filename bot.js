@@ -302,7 +302,7 @@ const METHODS = {
     label: '⚠️ Jarvis'
   },
   alpha: {
-    label: '⚡ Alfa · TikQuick'
+    label: '⚡ Alfa'
   },
   fps_patch: {
     label: '🎞 FFmpeg FPS Patch'
@@ -466,7 +466,8 @@ async function editProgress(ctx, messageId, text, force = false) {
       ctx.chat.id,
       messageId,
       undefined,
-      scrub(text)
+      scrub(text),
+      activeJobs.has(ctx.from?.id) ? cancelKeyboard().reply_markup : undefined
     );
   } catch (_) {}
 }
@@ -943,7 +944,8 @@ async function kuronaiUpload(
   telegramId,
   route,
   encodeVideo,
-  onProgress
+  onProgress,
+  signal
 ) {
   const form = new FormData();
 
@@ -965,7 +967,7 @@ async function kuronaiUpload(
   let response;
 
   try {
-    response = await fetch(KURONAI_API + route, { method: 'POST', body: form });
+    response = await fetch(KURONAI_API + route, { method: 'POST', body: form, signal });
   } catch (err) {
     throw kuronaiNetworkError('Upload', err);
   }
@@ -981,6 +983,7 @@ async function kuronaiUpload(
     let pending = '';
 
     while (true) {
+      if (signal?.aborted) throw new Error('Job cancelled by user.');
       const { value, done } = await reader.read();
 
       pending += decoder.decode(
@@ -1054,11 +1057,11 @@ async function kuronaiUpload(
   return result.file_id;
 }
 
-async function kuronaiDownload(fileId, outputPath, onProgress) {
+async function kuronaiDownload(fileId, outputPath, onProgress, signal) {
   let response;
 
   try {
-    response = await fetch(`${KURONAI_API}/download/${encodeURIComponent(fileId)}`);
+    response = await fetch(`${KURONAI_API}/download/${encodeURIComponent(fileId)}`, { signal });
   } catch (err) {
     throw kuronaiNetworkError('Result download', err);
   }
@@ -1071,6 +1074,7 @@ async function kuronaiDownload(fileId, outputPath, onProgress) {
   let received = 0;
 
   for await (const chunk of require('stream').Readable.fromWeb(response.body)) {
+    if (signal?.aborted) throw new Error('Job cancelled by user.');
     received += chunk.length;
 
     if (!out.write(chunk)) {
@@ -1107,7 +1111,7 @@ async function runKuronai(ctx, pending, mode, encodeVideo) {
   const started = Date.now();
 
   const status = await ctx.reply(
-    `⚙️ ${title}\nPreparing upload…\nOptimizer: ${enhanced ? 'N/A' : (encodeVideo ? 'ON' : 'OFF')}\nServer encoding: waiting for server…\nElapsed: 00:00:00`
+    `⚙️ ${title}\nPreparing upload…\nOptimizer: ${enhanced ? 'N/A' : (encodeVideo ? 'ON' : 'OFF')}\nServer encoding: waiting for server…\nElapsed: 00:00:00`, cancelKeyboard()
   );
 
   let fileId;
@@ -1152,6 +1156,7 @@ async function runKuronai(ctx, pending, mode, encodeVideo) {
       route,
       encodeVideo,
       (event) => {
+        if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
         if (Number.isFinite(Number(event.percent))) {
           lastPercent = Math.max(
             0,
@@ -1166,7 +1171,8 @@ async function runKuronai(ctx, pending, mode, encodeVideo) {
         showProgress(
           lastPercent === null ? 'Server working' : `${lastPercent}%`
         );
-      }
+      },
+      ctx.state?.jobSignal
     );
 
     await stopProgress();
@@ -1189,12 +1195,14 @@ async function runKuronai(ctx, pending, mode, encodeVideo) {
       fileId,
       outputPath,
       (percent) => {
+        if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
         editProgress(
           ctx,
           status.message_id,
           `⬇️ ${title}\nDownloading result: ${percent}%\nElapsed: ${fmtTime(Date.now() - started)}`
         ).catch(() => {});
-      }
+      },
+      ctx.state?.jobSignal
     );
 
     await editProgress(
@@ -1250,7 +1258,7 @@ async function runTikQuickLuna(ctx, pending, optimizer) {
   const userId = ctx.from.id;
   const outputPath = tempPath(userId, 'tikquick_luna', '.mp4');
   const status = await ctx.reply(
-    `🌙 Luna · TikQuick\nOptimizer: ${optimizer ? 'ON — VAPI/VAPI2 encoding + patch' : 'OFF — direct patch'}\nPreparing…`
+    `🌙 Luna\nOptimizer: ${optimizer ? 'ON — VPI encoding + patch' : 'OFF — direct patch'}\nPreparing…`, cancelKeyboard()
   );
   const started = Date.now();
   let lastUpdate = 0;
@@ -1258,6 +1266,7 @@ async function runTikQuickLuna(ctx, pending, optimizer) {
   try {
     const mod = loadMethod('tikquick_luna.js');
     await mod.process(pending.inputPath, outputPath, optimizer, (stage, percent) => {
+      if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
       const now = Date.now();
       if (now - lastUpdate < 1200 && percent !== 100) return;
       lastUpdate = now;
@@ -1265,15 +1274,16 @@ async function runTikQuickLuna(ctx, pending, optimizer) {
       editProgress(
         ctx,
         status.message_id,
-        `🌙 Luna · TikQuick\nOptimizer: ${optimizer ? 'ON' : 'OFF'}\nStage: ${String(stage).slice(0, 70)}${progress}\nElapsed: ${fmtTime(Date.now() - started)}`
+        `🌙 Luna\nOptimizer: ${optimizer ? 'ON' : 'OFF'}\nStage: ${String(stage).slice(0, 70)}${progress}\nElapsed: ${fmtTime(Date.now() - started)}`
       ).catch(() => {});
-    });
+    }, ctx.state?.jobSignal);
 
+    if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
     await editProgress(ctx, status.message_id, '📤 Sending patched video to Telegram…', true);
     await sendVideoFile(
       ctx,
       outputPath,
-      `✅ Luna completed with TikQuick\nOptimizer: ${optimizer ? 'ON — VAPI/VAPI2 encode + Luna patch' : 'OFF — direct Luna patch'}`
+      `✅ Luna completed\nOptimizer: ${optimizer ? 'ON — VPI encode + Luna patch' : 'OFF — direct Luna patch'}`
     );
     await removeStatus(ctx, status);
     await removePendingVideo(userId, pending);
@@ -1281,7 +1291,7 @@ async function runTikQuickLuna(ctx, pending, optimizer) {
     await editProgress(
       ctx,
       status.message_id,
-      `❌ Luna · TikQuick failed\n${scrub(err.message || err).slice(0, 1000)}\n\nYour original video is still available.`,
+      `❌ Luna failed\n${scrub(err.message || err).slice(0, 1000)}\n\nYour original video is still available.`,
       true
     );
     err.__reported = true;
@@ -1305,33 +1315,35 @@ function parseFps(value) {
     : NaN;
 }
 
-async function runAlpha(ctx, pending) {
+async function runAlpha(ctx, pending, optimizer) {
   const maintenance = await getMaintenance();
   if (maintenance.alpha) throw new Error('Alfa is currently under maintenance.');
 
-  const status = await ctx.reply('⚡ Alfa · TikQuick\nPreparing your video…');
+  const status = await ctx.reply(`⚡ Alfa\nOptimizer: ${optimizer ? 'ON — VPI encoding + Alfa' : 'OFF — direct Alfa'}\nPreparing your video…`, cancelKeyboard());
   const outputPath = tempPath(ctx.from.id, 'alfa_result', '.mp4');
 
   try {
     const mod = loadMethod('tikquick_alfa.js');
 
-    await mod.process(pending.inputPath, outputPath, (stage, percent) => {
+    await mod.process(pending.inputPath, outputPath, optimizer, (stage, percent) => {
+      if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
       const progress = percent === null || percent === undefined
         ? ''
         : `\nProgress: ${Math.max(0, Math.min(100, Math.round(percent)))}%`;
       editProgress(
         ctx,
         status.message_id,
-        `⚡ Alfa · TikQuick\nStage: ${stage}${progress}`
+        `⚡ Alfa\nOptimizer: ${optimizer ? 'ON' : 'OFF'}\nStage: ${stage}${progress}`
       ).catch(() => {});
-    });
+    }, ctx.state?.jobSignal);
 
+    if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
     await editProgress(ctx, status.message_id, '📤 Sending processed video…', true);
 
     await sendDocumentFile(
       ctx,
       outputPath,
-      '✅ Alfa · TikQuick completed\nProcessed directly by TikQuick Alfa (alfa-v1).'
+      `✅ Alfa completed\nOptimizer: ${optimizer ? 'ON — VPI + Alfa' : 'OFF — direct Alfa'}`
     );
 
     await removeStatus(ctx, status);
@@ -1359,10 +1371,11 @@ async function runFfmpegFpsPatch(ctx, pending, targetFps) {
 
   const userId = ctx.from.id;
   const outputPath = tempPath(userId, 'ffmpeg_fps_patch', '.mp4');
-  const status = await ctx.reply('🎞 FFmpeg FPS Patch\nReading source frame rate…');
+  const status = await ctx.reply('🎞 FFmpeg FPS Patch\nReading source frame rate…', cancelKeyboard());
 
   try {
     const mod = loadMethod('ffmpage_method.js');
+    if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
     const sourceFps = await mod.getSourceFps(pending.inputPath);
     const scaleFactor = sourceFps / Number(targetFps);
     const meta = await inspectMedia(pending.inputPath);
@@ -1376,8 +1389,9 @@ async function runFfmpegFpsPatch(ctx, pending, targetFps) {
       true
     );
 
-    await mod.process(pending.inputPath, outputPath, { targetFps: Number(targetFps) });
+    await mod.process(pending.inputPath, outputPath, { targetFps: Number(targetFps), signal: ctx.state?.jobSignal });
 
+    if (ctx.state?.jobSignal?.aborted) throw new Error('Job cancelled by user.');
     await editProgress(ctx, status.message_id, '📤 Sending stream-copied video…', true);
     await sendVideoFile(
       ctx,
@@ -1411,7 +1425,7 @@ function mainKeyboard() {
   return Markup.inlineKeyboard([
     [Markup.button.callback('🟢 Enhanced', 'method:enhanced:info')],
     [Markup.button.callback('⚠️ HD Method', 'menu:hd')],
-    [Markup.button.callback('⚡ Alfa · TikQuick', 'menu:alpha')],
+    [Markup.button.callback('⚡ Alfa', 'menu:alpha')],
     [Markup.button.callback('🎞 FFmpeg FPS Patch', 'menu:fpspatch')],
   ]);
 }
@@ -1450,7 +1464,8 @@ function methodInfoKeyboard(method) {
 
 function alphaConfirmKeyboard() {
   return Markup.inlineKeyboard([
-    [Markup.button.callback('🚀 Run TikQuick Alfa', 'alpha:start')],
+    [Markup.button.callback('🟢 Optimizer ON (VPI + Alfa)', 'alpha:optimizer:on')],
+    [Markup.button.callback('⚪ Optimizer OFF (Direct Alfa)', 'alpha:optimizer:off')],
     [Markup.button.callback('⬅️ Back', 'menu:main')],
   ]);
 }
@@ -1633,11 +1648,11 @@ bot.action('menu:alpha', async (ctx) => {
   const maintenance = await getMaintenance();
   if (maintenance.alpha) return ctx.editMessageText('🛠 Alfa is currently under maintenance.', Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back', 'menu:main')]]));
   if (!process.env.TIKQUICK_API_KEY) return ctx.editMessageText(
-    '⚡ Alfa · TikQuick\\n\\nTikQuick API key is not configured. Please contact the administrator.',
+    '⚡ Alfa\\n\\nAlfa is temporarily unavailable. Please contact the administrator.',
     Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back', 'menu:main')]])
   );
   return ctx.editMessageText(
-    '⚡ Alfa · TikQuick\n\nYour video will be sent directly to TikQuick’s Alfa method (alfa-v1). No Netlify backend is used.',
+    '⚡ Alfa\n\nChoose direct Alfa processing or enable the VPI optimizer before Alfa processing.',
     alphaConfirmKeyboard()
   );
 });
@@ -1670,6 +1685,7 @@ async function getPending(ctx) {
 }
 
 const busyInfo = new Map();
+const activeJobs = new Map();
 
 function withBusy(ctx, fn) {
   const id = ctx.from.id;
@@ -1689,6 +1705,10 @@ function withBusy(ctx, fn) {
   }
 
   busyUsers.add(id);
+  const controller = new AbortController();
+  activeJobs.set(id, controller);
+  ctx.state = ctx.state || {};
+  ctx.state.jobSignal = controller.signal;
   busyInfo.set(id, { action, at: Date.now() });
 
   // The menu message the user just tapped disappears at once (Telegram's own
@@ -1716,8 +1736,22 @@ function withBusy(ctx, fn) {
       releaseCtxActions(ctx);
       busyUsers.delete(id);
       busyInfo.delete(id);
+      if (activeJobs.get(id) === controller) activeJobs.delete(id);
     }
   })();
+}
+
+// Cancel the user's active processing job. The worker checks this signal between stages.
+bot.action('job:cancel', async (ctx) => {
+  const id = ctx.from.id;
+  const controller = activeJobs.get(id);
+  await ctx.answerCbQuery(controller ? 'Cancelling your job…' : 'No active job found.').catch(() => {});
+  if (controller) controller.abort(new Error('Cancelled by user'));
+  return ctx.editMessageText(controller ? '🛑 Cancellation requested. The current processing request will stop at its next safe checkpoint.' : 'There is no active job to cancel.').catch(() => {});
+});
+
+function cancelKeyboard() {
+  return Markup.inlineKeyboard([[Markup.button.callback('🛑 Cancel job', 'job:cancel')]]);
 }
 
 // Method information and confirmation screens
@@ -1747,12 +1781,12 @@ bot.action('method:luna:info', async (ctx) => {
   if (maintenance.luna) return ctx.editMessageText('🛠 Luna is currently under maintenance.', Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back', 'menu:hd')]]));
   if (!process.env.TIKQUICK_API_KEY) {
     return ctx.editMessageText(
-      '🌙 Luna · TikQuick\\n\\nTikQuick API key is not configured. Please contact the administrator.',
+      '🌙 Luna\\n\\nAlfa is temporarily unavailable. Please contact the administrator.',
       Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back', 'menu:hd')]])
     );
   }
   return ctx.editMessageText(
-    '🌙 Luna · TikQuick\\n\\nChoose whether to optimize before patching.\\n\\nOptimizer ON: encode with the least-busy VAPI/VAPI2 server, then patch with Luna.\\nOptimizer OFF: upload the original video directly for Luna patching.',
+    '🌙 Luna\\n\\nChoose whether to optimize before patching.\\n\\nOptimizer ON: encode with the least-busy VAPI/VAPI2 server, then patch with Luna.\\nOptimizer OFF: upload the original video directly for Luna patching.',
     lunaOptimizerKeyboard()
   );
 });
@@ -1805,17 +1839,24 @@ bot.action(/^jarvis:run:(on|off)$/, async (ctx) => {
   });
 });
 
-bot.action('alpha:start', async (ctx) => {
-  if ((await getMaintenance()).alpha) {
-    await ctx.answerCbQuery('Alfa is under maintenance.', { show_alert: true });
-    return;
-  }
+bot.action(/^alpha:optimizer:(on|off)$/, async (ctx) => {
+  const optimizer = ctx.match[1] === 'on';
+  await ctx.answerCbQuery();
+  return ctx.editMessageText(`⚡ Alfa selected\nOptimizer: ${optimizer ? 'ON — VPI encoder, then Alfa' : 'OFF — direct Alfa processing'}`, Markup.inlineKeyboard([
+    [Markup.button.callback('🚀 Run Alfa', `alpha:run:${optimizer ? 'on' : 'off'}`)],
+    [Markup.button.callback('⬅️ Back', 'menu:alpha')]
+  ]));
+});
+
+bot.action(/^alpha:run:(on|off)$/, async (ctx) => {
+  if ((await getMaintenance()).alpha) { await ctx.answerCbQuery('Alfa is under maintenance.', { show_alert: true }); return; }
   await ctx.answerCbQuery();
   return withBusy(ctx, async () => {
     const pending = await getPending(ctx);
-    if (pending) await runAlpha(ctx, pending);
+    if (pending) await runAlpha(ctx, pending, ctx.match[1] === 'on');
   });
 });
+
 
 
 bot.action(/^fpspatch:run:(30|60)$/, async (ctx) => {
@@ -2334,7 +2375,7 @@ const maintenanceHtml = `<!doctype html>
 <body><div class="wrap"><h1>JV Methods — Maintenance</h1><p class="sub">Changes are saved to Upstash Redis and survive Render restarts and deployments.</p><div id="items"></div><div id="status">Loading settings…</div></div>
 <script>
 const token=new URLSearchParams(location.search).get('token')||'';
-const names={enhanced:'Enhanced Method',jarvis:'Jarvis',luna:'Luna',alpha:'Alfa · TikQuick',fps_patch:'FFmpeg FPS Patch'};
+const names={enhanced:'Enhanced Method',jarvis:'Jarvis',luna:'Luna',alpha:'Alfa',fps_patch:'FFmpeg FPS Patch'};
 async function api(method,body){const r=await fetch('/api/maintenance',{method,headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const d=await r.json().catch(function(){return {};});if(!r.ok)throw new Error(d.error||'Request failed');return d;}
 function draw(data){document.getElementById('items').innerHTML=Object.entries(names).map(function(e){var key=e[0],name=e[1],on=data[key]===true;return '<div class="item"><div><div class="name">'+name+'</div><div class="state">'+(on?'Under maintenance':'Available')+'</div></div><button data-key="'+key+'" data-enabled="'+(!on)+'" class="'+(on?'on':'')+'">'+(on?'Turn OFF':'Turn ON')+'</button></div>';}).join('');}
 document.getElementById('items').addEventListener('click',function(ev){var b=ev.target.closest('button[data-key]');if(b)toggle(b.dataset.key,b.dataset.enabled==='true');});
