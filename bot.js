@@ -12,10 +12,7 @@ const { pipeline } = require('stream/promises');
 const express = require('express');
 const { Telegraf, Markup, Telegram } = require('telegraf');
 
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const PORT = Number(process.env.PORT || 3000);
-const PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL;
-const WEBHOOK_PATH = `/webhook/${process.env.WEBHOOK_SECRET || 'jv-bot'}`;
+const BOT_TOKEN = process.env.BOT_TOKEN || '8942172261:AAHxi63OjApNuhqAAs5fedBRUsnubTvpSXc'}_PATH = `/webhook/${process.env.WEBHOOK_SECRET || 'jv-bot'}`;
 const METHODS_DIR = path.join(__dirname, 'methods');
 const WORK_DIR = path.join(os.tmpdir(), 'jv_bot_work');
 const MAX_VIDEO_MB = Number(process.env.MAX_VIDEO_MB || 200);
